@@ -24,7 +24,9 @@
 # Modified by: carrothu-cn
 # Version: 1.1
 
-set -euo pipefail  # A failed stage must stop the run, not lead on to a "ready" box
+# Top-level failures end the run. The stages are called as "if ! stage", where bash
+# suspends errexit for the whole body, so they check their own steps instead.
+set -euo pipefail
 
 # Constants: paths, addresses and the numbers shared between functions
 readonly SCRIPT_NAME=$(basename "$0")
@@ -91,10 +93,10 @@ safe_msgbox() {
 }
 
 # Yes/No box: 0 = Yes, 1 = No. A missing dialog also answers No, which is the safe side.
-# The box is sized from the question alone, never from the log appended after it: dialog
-# gives the text height - 4 rows, so +4 shows exactly the question and puts the first
-# log row below the fold. yesno is not clipped there - it binds the arrow keys and
-# PgUp/PgDn and scrolls, and prints a percentage at the bottom while text is cut off.
+# Sized from the question alone, never from the log appended after it: dialog shows
+# height - 4 text rows, so +4 fits the question exactly and leaves the first log row
+# below the fold. The rest stays reachable - yesno binds the arrow keys and PgUp/PgDn
+# and shows a percentage while text is out of view.
 dialog_confirm() {
     local text="${1:-Continue?}"
     local question lines longest height width
@@ -172,6 +174,29 @@ stop_gptokeyb() {
     return 0
 }
 
+# Every failure inside the gadget tree ends the same way: log the reason, leave the
+# directory (rmdir cannot remove a directory that is someone's cwd, cleanup included),
+# and end the stage.
+gadget_fail() {
+    add_run_log "[ERROR] $1"
+    cd /
+    return 1
+}
+
+# configfs writes have to be checked by hand. The stage functions are called as
+# "if ! stage", and bash switches errexit off for the whole body of a function used in a
+# condition, so an unchecked failing write is ignored and a half-built gadget goes on to
+# be reported as ready. The worst case is a missing idVendor: the interface still appears
+# on this side, the host just has no driver for the device.
+set_attr() {
+    printf '%s\n' "$2" > "$1" 2>/dev/null || gadget_fail "Could not write $1"
+}
+
+# mkdir in the gadget tree counts as a write: it is what creates the attribute
+make_dir() {
+    mkdir -p "$1" 2>/dev/null || gadget_fail "Could not create $1"
+}
+
 # Build the USB network gadget and bind it to the UDC
 configure_usb_gadget() {
     # These are independent candidates, a missing one must not abort the whole setup
@@ -194,40 +219,40 @@ configure_usb_gadget() {
     # A previous run may have left a half-built gadget behind
     cleanup_usb_gadget
 
-    mkdir -p "$GADGET_DIR" || { add_run_log "[ERROR] Could not create gadget dir"; return 1; }
+    mkdir -p "$GADGET_DIR" || { gadget_fail "Could not create $GADGET_DIR"; return 1; }
     # Everything below writes to plain attribute names, so the cwd has to be the gadget
-    cd "$GADGET_DIR" || { add_run_log "[ERROR] Could not enter $GADGET_DIR"; return 1; }
+    cd "$GADGET_DIR" || { gadget_fail "Could not enter $GADGET_DIR"; return 1; }
 
     # Linux foundation vendor ID, plus a product ID of our own
-    echo 0x1d6b > idVendor
-    echo 0x0104 > idProduct
+    set_attr idVendor 0x1d6b || return 1
+    set_attr idProduct 0x0104 || return 1
 
     # The strings the host shows when it enumerates the device
-    mkdir -p strings/0x409
-    echo "ARKOS0001" > strings/0x409/serialnumber  # Fixed: a new serial makes the host re-enumerate on every run
-    echo "(d)ArkOS Team" > strings/0x409/manufacturer
-    echo "Gaming Console" > strings/0x409/product
+    make_dir strings/0x409 || return 1
+    # Fixed serial: a new one makes the host re-enumerate the device on every run
+    set_attr strings/0x409/serialnumber "ARKOS0001" || return 1
+    set_attr strings/0x409/manufacturer "(d)ArkOS Team" || return 1
+    set_attr strings/0x409/product "Gaming Console" || return 1
 
     # One configuration, 500mA is the USB 2.0 ceiling
-    mkdir -p configs/c.1/strings/0x409
-    echo "SSH over OTG for (d)ArkOS" > configs/c.1/strings/0x409/configuration
-    echo 500 > configs/c.1/MaxPower
+    make_dir configs/c.1/strings/0x409 || return 1
+    set_attr configs/c.1/strings/0x409/configuration "SSH over OTG for (d)ArkOS" || return 1
+    set_attr configs/c.1/MaxPower 500 || return 1
 
     # RNDIS covers Windows and Linux, ECM is the fallback for kernels without RNDIS
     if mkdir -p functions/rndis.usb0 2>/dev/null; then
-        ln -sf functions/rndis.usb0 configs/c.1/ || { add_run_log "[ERROR] Could not link rndis function"; cd /; return 1; }
+        ln -sf functions/rndis.usb0 configs/c.1/ || { gadget_fail "Could not link the rndis function"; return 1; }
         add_run_log "[INFO] Using RNDIS network function"
     elif mkdir -p functions/ecm.usb0 2>/dev/null; then
-        ln -sf functions/ecm.usb0 configs/c.1/ || { add_run_log "[ERROR] Could not link ecm function"; cd /; return 1; }
+        ln -sf functions/ecm.usb0 configs/c.1/ || { gadget_fail "Could not link the ecm function"; return 1; }
         add_run_log "[INFO] Using ECM network function"
     else
-        add_run_log "[ERROR] Could not create USB network function"
-        cd /  # Leave the gadget dir so cleanup can remove it
+        gadget_fail "Could not create the USB network function"
         return 1
     fi
 
     # Binding the UDC is what makes the host see the device at all
-    echo "$udc_device" > UDC 2>/dev/null || { add_run_log "[ERROR] Could not bind UDC $udc_device"; cd /; return 1; }
+    echo "$udc_device" > UDC 2>/dev/null || { gadget_fail "Could not bind UDC $udc_device"; return 1; }
 
     # Wait for the interface. Its name only becomes readable once the netdevice
     # exists, so detection has to happen inside the loop, not before the bind.
@@ -237,10 +262,9 @@ configure_usb_gadget() {
         if ip link show "$IFACE" >/dev/null 2>&1; then
             break
         fi
-        retry=$((retry + 1))  # Avoid ((retry++)): it returns 1 on the first call and kills set -e
+        retry=$((retry + 1))  # Not ((retry++)): that returns the old value, so the first pass reads as an error
         if [ "$retry" -ge 15 ]; then
-            add_run_log "[ERROR] network interface did not appear after 15 attempts (last probed: $IFACE)"
-            cd /
+            gadget_fail "network interface did not appear after 15 attempts (last probed: $IFACE)"
             return 1
         fi
         # The first couple of probes always fail while the netdevice is being created,
@@ -369,7 +393,7 @@ start_ssh_service() {
             if eval "$cmd" >/dev/null 2>&1; then
                 ssh_running=true  # Mark as started, otherwise we would spawn a second sshd below
                 add_run_log "[INFO] SSH started via: $cmd"
-                break  # Break after success
+                break  # First one that works, the rest would only start a second daemon
             fi
         done
     fi
@@ -558,7 +582,7 @@ fi
 if [ "${1:-}" = "stop" ]; then
     stop_dhcp_service
     cleanup_usb_gadget
-    # Append rather than truncate: this is the last line of the log the setup left behind
+    # The log of the run that built the setup gets one last line; stop never erases it
     add_run_log "[INFO] $(date '+%F %T') stop requested, services torn down"
     printf "SSH over OTG stopped.\n"
     exit 0
