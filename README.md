@@ -1,7 +1,5 @@
 # SSH over OTG for (d)ArkOS
 
-v1.1
-
 This script enables SSH/SFTP access to your (d)ArkOS device via USB OTG connection.<br>
 本脚本通过 USB OTG 连接为 (d)ArkOS 设备提供 SSH/SFTP 访问。
 
@@ -22,7 +20,7 @@ Place this script in /opt/system/Tools or /roms/ports and run it on your device.
 将脚本置于 /opt/system/Tools 或 /roms/ports，在设备上执行。
 
 Startup takes a few seconds. Once the dialog appears, the OTG link is ready: Yes tears the network down on exit, No leaves it running. No is the default.<br>
-等待数秒，对话框出现后即可通过 OTG 连接；选择 Yes 在退出时拆除网络，选择 No 保留运行，默认选项为 No。
+等待数秒，对话框出现后即可通过 OTG 连接；选择 Yes 在退出时清除网络，选择 No 后台运行，默认选项为 No。
 
 The gadget, DHCP and SSH service keep running after the script exits. Run it again to stop them, or pass `stop`:<br>
 脚本退出后 gadget、DHCP 与 SSH 服务继续运行。再次执行脚本或传入 `stop` 参数可将其停止：
