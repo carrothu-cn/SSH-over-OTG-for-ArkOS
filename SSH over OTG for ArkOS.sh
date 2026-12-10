@@ -1,274 +1,541 @@
 #!/bin/bash
-# SSH over OTG for ArkOS
-# 
-# This script enables SSH/SFTP access to your ArkOS device via USB OTG connection.
-# It configures a USB gadget that creates a network interface and provides DHCP service for automatic IP assignment to connected devices.
+# SSH over OTG for (d)ArkOS
+#
+# SSH/SFTP into the device over the USB cable you charge it with. The script builds a
+# USB network gadget, puts a DHCP server on it and makes sure sshd is up.
 #
 # Features:
-# - Creates USB RNDIS/ECM network gadget
-# - Assigns static IP to device (192.168.7.1)
-# - Provides DHCP service to connected clients (range: 192.168.7.100-200)
-# - Starts SSH service for remote access
-# - Supports gamepad controls via gptokeyb
+# - USB RNDIS gadget, ECM when the kernel has no RNDIS
+# - Device address 192.168.7.1, DHCP pool 192.168.7.100-200
+# - No gateway and no DNS are announced, so the host keeps its own internet access
+# - sshd running, reachable as ark@192.168.7.1 (default password: ark)
+# - Gamepad control via gptokeyb
 #
-# Uasge:
-# Place this script to /opt/system/Tools or /roms/ports and run it in your device.
+# Usage:
+# Place this script in /opt/system/Tools or /roms/ports and run it on the device.
+# The gadget, DHCP and sshd keep running after the script exits.
+# Run it again while it is up to stop it, or call it with "stop":
+#   ./"SSH over OTG for ArkOS.sh" stop
 #
 # Based on work by AlternativeRoom4499
 # https://www.reddit.com/r/R36S/comments/1kzwn5d/ssh_over_otg_on_arkos_installed_r36sc/
 # Modified by: carrothu-cn
-# Version: 1.0
+# Version: 1.1
 
 set -euo pipefail  # Enable strict error handling mode
 
-# Configuration variables - Using readonly to declare constants
-readonly SCRIPT_NAME=$(basename "$0")  # Script filename
-readonly CURR_TTY="/dev/tty1"  # Current terminal device
-readonly GADGET_DIR="/sys/kernel/config/usb_gadget/arkos_ssh"  # USB gadget configuration directory
-readonly DEVICE_IP="192.168.7.1"  # Device IP address
-readonly DHCP_START="192.168.7.100"  # DHCP assignment start IP
-readonly DHCP_END="192.168.7.200"  # DHCP assignment end IP
-readonly DHCP_SUBNET="255.255.255.0"  # Subnet mask
-RUN_LOG="log message:"  # Log recording variable
+# Constants: paths, addresses and the numbers shared between functions
+readonly SCRIPT_NAME=$(basename "$0")
+readonly BACKTITLE="SSH over OTG for (d)ArkOS"
+readonly DIALOG_TITLE="SSH over OTG for (d)ArkOS"
+readonly CURR_TTY="/dev/tty1"
+readonly GADGET_DIR="/sys/kernel/config/usb_gadget/ssh"
+readonly DEVICE_IP="192.168.7.1"
+readonly DHCP_START="192.168.7.100"
+readonly DHCP_END="192.168.7.200"
+readonly DHCP_SUBNET="255.255.255.0"
+readonly DHCP_CONF="/tmp/usb_dhcp.conf"
+readonly DHCP_PID="/tmp/usb_dhcp.pid"
+readonly DHCP_LEASE="/tmp/usb_dhcp.leases"  # Keep leases off the SD card (dnsmasq defaults to /var/lib/misc)
+readonly LOCK_FILE="/tmp/ssh_over_otg.lock"  # Serialises concurrent runs
+readonly GPT_BIN="/opt/inttools/gptokeyb"
+readonly GPT_KEYS="/opt/inttools/keys.gptk"
 
-# Set locale environment variables
-export LANG=C.UTF-8  # Set language environment to UTF-8
-export LC_ALL=C.UTF-8  # Set localization environment
-export TERM=linux  # Set terminal type
-unset FBTERM  # Unset FBTERM environment variable
+RUN_LOG=""  # Collected lines, shown only when a stage fails
+SERVICE_UP=0  # 1 = services are running; on exit we keep them alive instead of tearing down
+STOP_REQUESTED=0  # 1 = the user asked to stop, so the tear-down is not a failure
+IFACE="usb0"  # Network interface name; the kernel decides it, see detect_iface()
 
-# Add log recording function
+# pkill/pgrep -f match against an extended regex, and the script name contains
+# characters like "(", so the pattern has to be escaped before use.
+readonly SCRIPT_PATTERN=$(printf '%s' "$SCRIPT_NAME" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+
+# Fixed UTF-8 locale: the boxes are drawn with line characters
+export LANG=C.UTF-8
+export LC_ALL=C.UTF-8
+export TERM=linux
+unset FBTERM
+
+# Log lines stay in memory. Only a failing run reads them back, into the last box.
 add_run_log() {
-    RUN_LOG+="\n$1"  # Append message to log variable
+    RUN_LOG+="\n$1"
 }
 
-# Initialize terminal display function
+# Take over the console: clear whatever the frontend left on screen
 init_terminal() {
-    printf "\033c\e[?25l" > "$CURR_TTY"  # Clear screen and hide cursor
-    # Set font, if font file exists then set, otherwise ignore errors
+    printf "\033c\e[?25l" > "$CURR_TTY" 2>/dev/null || true  # Clear screen, hide cursor
+    # A font that fits the small screen; a missing file just means keep the default
     setfont /usr/share/consolefonts/Lat7-Terminus16.psf.gz 2>/dev/null || true
-    printf "\033cSSH over OTG for ArkOS loading, please wait..."> "$CURR_TTY"  # Display loading information
-    sleep 1  # Wait 1 second
+    printf "\033cSSH over OTG for (d)ArkOS loading, please wait...\n" > "$CURR_TTY" 2>/dev/null || true
+    sleep 1  # Long enough to read the line above
 }
 
-# Safe dialog message box function - Prevents errors from interrupting
+# Text box with one OK button. Never fails: a missing dialog must not abort the run
+# Text must already contain real newlines: msgbox does not scroll, so long text is clipped
 safe_msgbox() {
-    # Display titled message box, output to current TTY, ignore if fails
-    dialog --backtitle "SSH over OTG for ArkOS by AlternativeRoom4499 & carrothu-cn" --title "SSH over OTG for ArkOS" --msgbox "${1:-Done.}" "${2:-6}" "${3:-40}" > "$CURR_TTY" || true
+    local text="${1:-Done.}"
+    local height="${2:-6}"
+    local width="${3:-40}"
+
+    if command -v dialog >/dev/null 2>&1; then
+        # Both stdout and stdin must be the console TTY, otherwise dialog cannot read keys
+        dialog --backtitle "$BACKTITLE" --title "$DIALOG_TITLE" --msgbox "$text" "$height" "$width" \
+            > "$CURR_TTY" < "$CURR_TTY" || true
+    else
+        # No dialog available - dump the text directly instead of failing silently
+        printf "\033c%s\n" "$text" > "$CURR_TTY" 2>/dev/null || true
+    fi
 }
 
-# Configure USB gadget function - Creates USB network device
-configure_usb_gadget() {
-    # Load required USB composite modules
-    modprobe libcomposite 2>/dev/null || { add_run_log "[ERROR] Could not load libcomposite"; return 1; }
-    modprobe usb_f_rndis 2>/dev/null || { add_run_log "[ERROR] Could not load rndis"; return 1; }
-    modprobe usb_f_ecm 2>/dev/null || { add_run_log "[ERROR] Could not load ecm"; return 1; }
+# Yes/No box: 0 = Yes, 1 = No. A missing dialog also answers No, which is the safe side.
+# The box is sized from its text: dialog clips silently, and a fixed 12x60 cut the
+# ready box down to the first few lines.
+dialog_confirm() {
+    local text="${1:-Continue?}"
+    local lines longest height width
 
-    # Detect UDC device - USB Device Controller
+    command -v dialog >/dev/null 2>&1 || return 1
+    lines=$(printf '%s\n' "$text" | wc -l)
+    longest=$(printf '%s\n' "$text" | awk 'length > m { m = length } END { print m + 0 }')
+    height=$((lines + 6))  # borders, padding and the button row
+    width=$((longest + 8))  # leave room for a long line plus the borders
+    [ "$height" -lt 10 ] && height=10
+    [ "$width" -lt 50 ] && width=50
+
+    dialog --backtitle "$BACKTITLE" --title "$DIALOG_TITLE" --defaultno --yesno "$text" "$height" "$width" \
+        > "$CURR_TTY" < "$CURR_TTY" || return 1
+    return 0
+}
+
+# The two lines every dialog repeats: how to connect, and with which password
+conn_info() {
+    printf '  ark@%s\n  (default password: ark)' "$DEVICE_IP"
+}
+
+# The kernel names the interface, not us: if another gadget already holds usb0 this
+# becomes usb1 and every hardcoded "usb0" would fail. Read the real name from configfs.
+# Before the gadget is bound the attribute reads "(unnamed net_device)", so the value
+# is only usable once it looks like an interface name.
+detect_iface() {
+    local f name
+    for f in "$GADGET_DIR/functions/rndis.usb0/ifname" "$GADGET_DIR/functions/ecm.usb0/ifname"; do
+        [ -r "$f" ] || continue
+        name=$(cat "$f" 2>/dev/null || true)
+        case "$name" in
+            ""|*[!A-Za-z0-9_.-]*) continue ;;  # placeholder or empty, keep looking
+        esac
+        [ "${#name}" -le 15 ] || continue  # IFNAMSIZ limit
+        IFACE="$name"
+        return 0
+    done
+    return 0  # Keep the previous value when no usable name is available yet
+}
+
+# True when a previous run already left a working setup behind
+gadget_is_up() {
+    # Content, not size: an unbound UDC still holds a single newline, so -s is always true
+    [ -n "$(cat "$GADGET_DIR/UDC" 2>/dev/null || true)" ] || return 1
+    ip link show "$IFACE" >/dev/null 2>&1 || return 1
+    pgrep -f "dnsmasq.*usb_dhcp" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+# Stop any gptokeyb instance started for this script
+stop_gptokeyb() {
+    pkill -f "gptokeyb -1 ${SCRIPT_PATTERN}" 2>/dev/null || true
+    return 0
+}
+
+# Build the USB network gadget and bind it to the UDC
+configure_usb_gadget() {
+    # These are independent candidates, a missing one must not abort the whole setup
+    for mod in libcomposite usb_f_rndis usb_f_ecm; do
+        modprobe "$mod" 2>/dev/null || add_run_log "[WARNING] modprobe $mod failed (builtin or not available)"
+    done
+
+    # The UDC is the controller the gadget binds to; one is plenty
     local udc_device=""
     if [ -d /sys/class/udc ]; then
-        for udc in /sys/class/udc/*; do
-            udc_device=$(basename "$udc")  # Get device name
-            add_run_log "[INFO] Found UDC: $udc_device"  # Record found UDC device
-            break  # Break after finding
-        done
+        udc_device=$(ls -1 /sys/class/udc 2>/dev/null | head -n 1 || true)
+    fi
+    if [ -z "$udc_device" ]; then
+        udc_device="ff300000.usb"  # RK3326 (R36S / RGB30 and friends) fallback
+        add_run_log "[WARNING] No UDC in /sys/class/udc, falling back to $udc_device"
     else
-        udc_device="ff300000.usb"  # Set default UDC device
-        add_run_log "[INFO] Using default UDC: $udc_device"  # Record using default device
+        add_run_log "[INFO] Found UDC: $udc_device"
     fi
 
-    # Clean previous configuration
+    # A previous run may have left a half-built gadget behind
     cleanup_usb_gadget
 
-    # Create new USB gadget configuration
     mkdir -p "$GADGET_DIR" || { add_run_log "[ERROR] Could not create gadget dir"; return 1; }
-    cd "$GADGET_DIR"  # Change to gadget directory
+    # Everything below writes to plain attribute names, so the cwd has to be the gadget
+    cd "$GADGET_DIR" || { add_run_log "[ERROR] Could not enter $GADGET_DIR"; return 1; }
 
-    # Set USB device identifiers
-    echo 0x1d6b > idVendor  # Set vendor ID
-    echo 0x0104 > idProduct  # Set product ID
+    # Linux foundation vendor ID, plus a product ID of our own
+    echo 0x1d6b > idVendor
+    echo 0x0104 > idProduct
 
-    # Configure device strings - for device identification
-    mkdir -p strings/0x409  # Create string directory
-    echo "ArkOS$(date +%s)" > strings/0x409/serialnumber  # Serial number (timestamp)
-    echo "ArkOS Team" > strings/0x409/manufacturer  # Manufacturer name
-    echo "Gaming Console" > strings/0x409/product  # Product name
+    # The strings the host shows when it enumerates the device
+    mkdir -p strings/0x409
+    echo "ARKOS0001" > strings/0x409/serialnumber  # Fixed: a new serial makes the host re-enumerate on every run
+    echo "(d)ArkOS Team" > strings/0x409/manufacturer
+    echo "Gaming Console" > strings/0x409/product
 
-    # Create configuration descriptor
-    mkdir -p configs/c.1/strings/0x409  # Create config string directory
-    echo "SSH over OTG for ArkOS" > configs/c.1/strings/0x409/configuration  # Configuration name
-    echo 500 > configs/c.1/MaxPower  # Maximum power
+    # One configuration, 500mA is the USB 2.0 ceiling
+    mkdir -p configs/c.1/strings/0x409
+    echo "SSH over OTG for (d)ArkOS" > configs/c.1/strings/0x409/configuration
+    echo 500 > configs/c.1/MaxPower
 
-    # Select network function - Prefer RNDIS, fallback to ECM
+    # RNDIS covers Windows and Linux, ECM is the fallback for kernels without RNDIS
     if mkdir -p functions/rndis.usb0 2>/dev/null; then
-        ln -sf functions/rndis.usb0 configs/c.1/  # Create symbolic link to config
+        ln -sf functions/rndis.usb0 configs/c.1/ || { add_run_log "[ERROR] Could not link rndis function"; cd /; return 1; }
+        add_run_log "[INFO] Using RNDIS network function"
     elif mkdir -p functions/ecm.usb0 2>/dev/null; then
-        ln -sf functions/ecm.usb0 configs/c.1/  # Create ECM symbolic link
+        ln -sf functions/ecm.usb0 configs/c.1/ || { add_run_log "[ERROR] Could not link ecm function"; cd /; return 1; }
+        add_run_log "[INFO] Using ECM network function"
     else
-        add_run_log "[ERROR] Could not create USB network function"  # Network function creation failed
+        add_run_log "[ERROR] Could not create USB network function"
+        cd /  # Leave the gadget dir so cleanup can remove it
         return 1
     fi
 
-    # Start USB gadget
-    echo "$udc_device" > UDC 2>/dev/null || { add_run_log "[ERROR] Could not start USB gadget"; return 1; }
-    sleep 3  # Wait 3 seconds for device to stabilize
+    # Binding the UDC is what makes the host see the device at all
+    echo "$udc_device" > UDC 2>/dev/null || { add_run_log "[ERROR] Could not bind UDC $udc_device"; cd /; return 1; }
 
-    # Wait for network interface to appear
-    local retry=0  # Retry counter
-    while [ $retry -lt 10 ]; do  # Max 10 retries
-        ip link show "usb0" >/dev/null 2>&1 && break  # Check if interface exists
-        add_run_log "[WARNING] usb0 not ready (try $((retry+1))/10)"  # Record retry info
-        sleep 2  # Wait 2 seconds before retry
-        ((retry++))  # Increment retry count
+    # Wait for the interface. Its name only becomes readable once the netdevice
+    # exists, so detection has to happen inside the loop, not before the bind.
+    local retry=0
+    while :; do
+        detect_iface
+        if ip link show "$IFACE" >/dev/null 2>&1; then
+            break
+        fi
+        retry=$((retry + 1))  # Avoid ((retry++)): it returns 1 on the first call and kills set -e
+        if [ "$retry" -ge 15 ]; then
+            add_run_log "[ERROR] network interface did not appear after 15 attempts (last probed: $IFACE)"
+            cd /
+            return 1
+        fi
+        # The first couple of probes always fail while the netdevice is being created,
+        # and 15 warnings would push the real error out of the failure box
+        if [ "$retry" -ge 3 ]; then
+            add_run_log "[WARNING] $IFACE not ready (try $retry/15)"
+        fi
+        sleep 1
     done
-    [ $retry -eq 10 ] && { add_run_log "[ERROR] usb0 not found"; return 1; }  # Fail after max retries
+    add_run_log "[INFO] Network interface: $IFACE"
+
+    cd /  # Never keep the gadget dir as working directory
     return 0
 }
 
-# Clean USB gadget configuration function
+# Unbind the gadget and remove its configfs tree
 cleanup_usb_gadget() {
-    [ -d "$GADGET_DIR" ] && {  # If gadget directory exists
-        echo "" > "$GADGET_DIR/UDC" 2>/dev/null || true  # Stop gadget
-        # Remove RNDIS and ECM links
-        rm -f "$GADGET_DIR/configs/c.1/"{rndis,ecm}.usb0 2>/dev/null || true
-        # Remove config and function directories
-        rmdir "$GADGET_DIR"/{configs/c.1,functions/{rndis,ecm}.usb0} 2>/dev/null || true
-        rmdir "$GADGET_DIR" 2>/dev/null || true  # Remove gadget directory
-    }
+    if [ -d "$GADGET_DIR" ]; then
+        echo "" > "$GADGET_DIR/UDC" 2>/dev/null || true  # Unbind: the host stops seeing the device
+        rm -f "$GADGET_DIR/configs/c.1/rndis.usb0" "$GADGET_DIR/configs/c.1/ecm.usb0" 2>/dev/null || true
+        # rmdir only accepts empty directories, so remove them bottom-up
+        rmdir "$GADGET_DIR/configs/c.1/strings/0x409" 2>/dev/null || true
+        rmdir "$GADGET_DIR/configs/c.1/strings" 2>/dev/null || true
+        rmdir "$GADGET_DIR/configs/c.1" 2>/dev/null || true
+        rmdir "$GADGET_DIR/configs" 2>/dev/null || true
+        rmdir "$GADGET_DIR/functions/rndis.usb0" 2>/dev/null || true
+        rmdir "$GADGET_DIR/functions/ecm.usb0" 2>/dev/null || true
+        rmdir "$GADGET_DIR/functions" 2>/dev/null || true
+        rmdir "$GADGET_DIR/strings/0x409" 2>/dev/null || true
+        rmdir "$GADGET_DIR/strings" 2>/dev/null || true
+        cd / 2>/dev/null || true  # A directory that is someone's cwd cannot be removed
+        rmdir "$GADGET_DIR" 2>/dev/null || true
+    fi
     return 0
 }
 
-# Configure network interface function
+# Put the device address on the interface
 configure_network() {
-    ip link show "usb0" >/dev/null 2>&1 || { add_run_log "[ERROR] usb0 does not exist"; return 1; }  # Check if network interface exists
-    
-    # Prefer ip command for network configuration
+    ip link show "$IFACE" >/dev/null 2>&1 || { add_run_log "[ERROR] $IFACE does not exist"; return 1; }
+
+    # ip is the modern tool, ifconfig is only there for very old images
     if command -v ip >/dev/null 2>&1; then
-        ip addr flush dev "usb0" 2>/dev/null || true  # Flush interface addresses
-        ip addr add "$DEVICE_IP/24" dev "usb0" 2>/dev/null || { add_run_log "[WARNING] Could not assign IP with ip"; return 1; }  # Add IP
-        ip link set "usb0" up 2>/dev/null || { add_run_log "[WARNING] Could not bring up usb0 with ip"; return 1; }  # Bring up interface
-        add_run_log "[INFO] interface usb0 brought up with ip"  # Record success info
-    elif command -v ifconfig >/dev/null 2>&1; then  # If no ip command, use ifconfig
-        ifconfig "usb0" "$DEVICE_IP" netmask "$DHCP_SUBNET" up 2>/dev/null || { add_run_log "[WARNING] Could not configure usb0 with ifconfig"; return 1; }  # Configure network
-        add_run_log "[INFO] usb0 configured with ifconfig"  # Record success info
+        ip addr flush dev "$IFACE" 2>/dev/null || true  # A leftover address would fight the new one
+        # /24 has to match DHCP_SUBNET, it is what hands the host its on-link route
+        ip addr add "$DEVICE_IP/24" dev "$IFACE" 2>/dev/null || { add_run_log "[ERROR] Could not assign $DEVICE_IP to $IFACE"; return 1; }
+        ip link set "$IFACE" up 2>/dev/null || { add_run_log "[ERROR] Could not bring $IFACE up"; return 1; }
+        add_run_log "[INFO] $IFACE up with $DEVICE_IP/24"
+    elif command -v ifconfig >/dev/null 2>&1; then
+        ifconfig "$IFACE" "$DEVICE_IP" netmask "$DHCP_SUBNET" up 2>/dev/null || { add_run_log "[ERROR] Could not configure $IFACE with ifconfig"; return 1; }
+        add_run_log "[INFO] $IFACE configured with ifconfig"
     else
-        add_run_log "[ERROR] No ip or ifconfig found"  # Both commands don't exist
+        add_run_log "[ERROR] No ip or ifconfig found"
         return 1
     fi
     return 0
 }
 
-# Start DHCP service function
+# Hand out leases on the gadget interface. dnsmasq runs without DNS (port=0)
 start_dhcp_service() {
-    command -v dnsmasq >/dev/null 2>&1 || { add_run_log "[ERROR] Dnsmasq not found"; return 1; }  # Check if dnsmasq exists
-    pkill -f "dnsmasq.*usb_dhcp.conf" 2>/dev/null || true  # Kill previous dnsmasq instances
-    
-    local config="/tmp/usb_dhcp.conf"  # Create config file path
-    # Create dnsmasq configuration file
-    cat > "$config" << EOF
+    command -v dnsmasq >/dev/null 2>&1 || { add_run_log "[ERROR] dnsmasq not found"; return 1; }
+    stop_dhcp_service  # Never let two servers share the pool
+
+    # The lease must carry no default route and no DNS server: give the host either
+    # one and Windows pushes its internet traffic into a cable with no uplink, then
+    # goes offline. Leaving the options out is not enough. dnsmasq fills in defaults
+    # of its own and announces ITSELF, and the obvious 0.0.0.0 is read as "this
+    # machine", which is 192.168.7.1 again. A bare option with no data is the
+    # documented way to switch a default off ("option:router will result in no router
+    # option being sent"). The netmask alone still gives the host its on-link route
+    # to 192.168.7.0/24, which is all SSH needs.
+    cat > "$DHCP_CONF" << EOF
 port=0
-interface=usb0
+interface=$IFACE
+dhcp-authoritative
 dhcp-range=$DHCP_START,$DHCP_END,12h
-dhcp-option=3,$DEVICE_IP
-dhcp-option=6,$DEVICE_IP
+dhcp-option=option:router
+dhcp-option=option:dns-server
+dhcp-leasefile=$DHCP_LEASE
 EOF
 
-    dnsmasq -C "$config" 2>/dev/null &  # Start dnsmasq in background
-    local pid=$!  # Get process ID
-    
-    # Check if process is actually running
-    kill -0 $pid 2>/dev/null && add_run_log "[INFO] DHCP started (PID: $pid)" || { add_run_log "[ERROR] dnsmasq failed to start"; return 1; }  # Check if process is alive
-    return 0
-}
+    # dnsmasq daemonizes on its own, so its exit status is the real startup result.
+    # Startup errors are printed before it forks, so stderr is worth capturing.
+    local err
+    if ! err=$(dnsmasq --conf-file="$DHCP_CONF" --pid-file="$DHCP_PID" 2>&1); then
+        add_run_log "[ERROR] dnsmasq failed to start: ${err:-no output}"
+        return 1
+    fi
 
-# Stop DHCP service function
-stop_dhcp_service() {
-    pkill -f "dnsmasq.*usb_dhcp.conf" 2>/dev/null || true  # Kill matching dnsmasq processes
-    rm -f "/tmp/usb_*.conf" 2>/dev/null || true  # Delete temporary config files
-    return 0
-}
-
-# Start SSH service function
-start_ssh_service() {
-    local ssh_running=false  # SSH running status variable
-    # Check if SSH service is already running
-    for svc in sshd ssh; do
-        pgrep -x "$svc" >/dev/null && ssh_running=true && add_run_log "[INFO] SSH ($svc) already running"  # Check sshd process
-        systemctl is-active --quiet "$svc" 2>/dev/null && ssh_running=true && add_run_log "[INFO] SSH ($svc) already running"  # Check service status
+    # Verify the daemon from the pid file it wrote
+    local retry=0
+    while [ "$retry" -lt 5 ]; do
+        if [ -s "$DHCP_PID" ] && kill -0 "$(cat "$DHCP_PID")" 2>/dev/null; then
+            add_run_log "[INFO] DHCP started (PID: $(cat "$DHCP_PID"))"
+            return 0
+        fi
+        retry=$((retry + 1))
+        sleep 1
     done
 
-    # If SSH not running, try to start it
+    add_run_log "[ERROR] dnsmasq did not stay up"
+    return 1
+}
+
+# Kill the dnsmasq this script started, and its temporary files with it
+stop_dhcp_service() {
+    pkill -f "dnsmasq.*usb_dhcp" 2>/dev/null || true  # The pattern only matches our own instance
+    rm -f "$DHCP_CONF" "$DHCP_PID" "$DHCP_LEASE" 2>/dev/null || true
+    return 0
+}
+
+# Get an sshd listening, whatever init system the image happens to use
+start_ssh_service() {
+    local ssh_running=false
+
+    # Already listening: leave it alone, a second sshd on :22 would fail anyway
+    if pgrep -x sshd >/dev/null 2>&1; then
+        ssh_running=true
+        add_run_log "[INFO] sshd already running"
+    else
+        for svc in ssh sshd; do
+            systemctl is-active --quiet "$svc" 2>/dev/null && { ssh_running=true; add_run_log "[INFO] $svc active"; break; }
+        done
+    fi
+
+    # Try the usual init systems, in order
     if [ "$ssh_running" = false ]; then
-        # Try different startup methods
         for cmd in "systemctl start ssh" "systemctl start sshd" "service ssh start" "service sshd start"; do
-            if eval "$cmd" 2>/dev/null; then
-                add_run_log "[INFO] SSH started via $cmd"  # Record successful startup method
+            if eval "$cmd" >/dev/null 2>&1; then
+                ssh_running=true  # Mark as started, otherwise we would spawn a second sshd below
+                add_run_log "[INFO] SSH started via: $cmd"
                 break  # Break after success
             fi
         done
-        
-        # If above methods fail, try starting sshd directly
-        if [ "$ssh_running" = false ] && [ -f /usr/sbin/sshd ]; then
-            /usr/sbin/sshd -D 2>/dev/null &  # Start sshd and run in background
-            local pid=$!  # Get process ID
-            if kill -0 $pid 2>/dev/null; then  # Check if process is alive
-                add_run_log "[INFO] SSH started directly (PID: $pid)"  # Record direct startup success
-                ssh_running=true
-            else
-                add_run_log "[ERROR] Could not start SSH daemon"  # Direct startup failed
-                return 1
-            fi
+    fi
+
+    # Last resort: start it ourselves. sshd daemonizes, so no -D here.
+    if [ "$ssh_running" = false ] && [ -x /usr/sbin/sshd ]; then
+        mkdir -p /run/sshd 2>/dev/null || true  # Debian sshd refuses to start without its privsep dir
+        local err
+        if err=$(/usr/sbin/sshd 2>&1); then
+            ssh_running=true
+            add_run_log "[INFO] SSH started via /usr/sbin/sshd"
+        else
+            add_run_log "[ERROR] Could not start SSH daemon: ${err:-no output}"
         fi
     fi
 
-    sleep 2  # Wait 2 seconds for service to start
-    # Verify SSH service is actually running
-    pgrep -x sshd >/dev/null || systemctl is-active --quiet ssh 2>/dev/null || systemctl is-active --quiet sshd 2>/dev/null || { add_run_log "[WARNING] SSH may not be running"; return 1; }  # Check if SSH is running
-    add_run_log "[INFO] SSH confirmed running"  # Record confirmation of running
+    if [ "$ssh_running" = false ]; then
+        add_run_log "[ERROR] No way to start SSH"
+        return 1
+    fi
+
+    # service and systemctl can both report success while nothing is listening
+    sleep 2
+    pgrep -x sshd >/dev/null || systemctl is-active --quiet ssh 2>/dev/null || systemctl is-active --quiet sshd 2>/dev/null \
+        || { add_run_log "[ERROR] SSH is not running"; return 1; }
+    add_run_log "[INFO] SSH confirmed running"
     return 0
 }
 
-# Setup gamepad support function
+# Map the pad to dialog keys, when gptokeyb is installed
 setup_gamepad_support() {
-    command -v /opt/inttools/gptokeyb &> /dev/null && {  # Check if gptokeyb exists
-        [ -e /dev/uinput ] && chmod 666 /dev/uinput 2>/dev/null || add_run_log "[WARNING] Could not change /dev/uinput permissions"  # Set uinput device permissions
-        export SDL_GAMECONTROLLERCONFIG_FILE="/opt/inttools/gamecontrollerdb.txt"  # Set game controller config file
-        pkill -f "gptokeyb -1 $SCRIPT_NAME" 2>/dev/null || true  # Kill previous gptokeyb instance
-        /opt/inttools/gptokeyb -1 $SCRIPT_NAME -c "/opt/inttools/keys.gptk" >/dev/null 2>&1 &  # Start gptokeyb
-    } || add_run_log "[WARNING] Gamepad support disabled. gptokeyb not found."  # gptokeyb doesn't exist
+    if [ ! -x "$GPT_BIN" ]; then
+        add_run_log "[WARNING] Gamepad support disabled: $GPT_BIN not found"
+        return 0
+    fi
+
+    # gptokeyb needs write access to uinput to inject the key presses
+    if [ -e /dev/uinput ]; then
+        chmod 666 /dev/uinput 2>/dev/null || add_run_log "[WARNING] Could not change /dev/uinput permissions"
+    else
+        add_run_log "[WARNING] /dev/uinput missing, gamepad hotkeys may not work"
+    fi
+
+    export SDL_GAMECONTROLLERCONFIG_FILE="/opt/inttools/gamecontrollerdb.txt"
+    stop_gptokeyb  # One instance per script, never two
+    # SCRIPT_NAME contains spaces - it must stay quoted or the argument gets split
+    "$GPT_BIN" -1 "$SCRIPT_NAME" -c "$GPT_KEYS" >/dev/null 2>&1 &
+    add_run_log "[INFO] gamepad mapping started"
     return 0
 }
 
-# Main execution function
+# Main flow: already-running check, staged setup, one closing question
 main() {
-    init_terminal  # Initialize terminal
-    setup_gamepad_support  # Setup gamepad support
-    
-    # Configure various components
-    configure_usb_gadget && add_run_log "[OK] USB Gadget configured" || add_run_log "[ERROR] USB Gadget configuration failed"  # Configure USB gadget
-    configure_network && add_run_log "[OK] Network configured" || add_run_log "[ERROR] Network configuration failed"  # Configure network
-    start_dhcp_service && add_run_log "[OK] DHCP service started" || add_run_log "[ERROR] DHCP service start failed"  # Start DHCP service
-    start_ssh_service && add_run_log "[OK] SSH service started" || add_run_log "[ERROR] SSH service start failed"  # Start SSH service
-    
-    # Prepare connection information
-    local connection_info="Plug the USB cable into OTG port and connect via SSH/SFTP:\nark@$DEVICE_IP (default password is: ark)\n\nIf auto-configuration fails, set your network adapter to:\nIP: 192.168.7.2, Netmask: 255.255.255.0\n\nOK to exit\n"
-    safe_msgbox "$connection_info\n$RUN_LOG" 12 70  # Display connection info and logs
-}
+    init_terminal
+    setup_gamepad_support
 
-# Cleanup function - Execute when script exits
-cleanup() {
-    stop_dhcp_service  # Stop DHCP service
-    cleanup_usb_gadget  # Clean USB gadget
-    printf "\033c\e[?25h" > "$CURR_TTY"  # Clear screen and show cursor
-    pkill -f "gptokeyb -1 $SCRIPT_NAME" 2>/dev/null || true  # Stop gamepad mapping
+    # detect_iface first: a running gadget may own an interface other than usb0.
+    # Rebuilding it makes the host re-enumerate the device and drops any live session,
+    # so the only thing offered here is stopping the existing setup.
+    detect_iface
+    if gadget_is_up; then
+        local ask
+        ask=$(printf '%s\n' \
+            'SSH over OTG is already running.' \
+            '' \
+            "$(conn_info)" \
+            '' \
+            'Stop it and disconnect?' \
+            '' \
+            '  Yes - unbind the gadget and stop DHCP' \
+            '  No  - keep it running, so you can stay connected')
+        if dialog_confirm "$ask"; then
+            SERVICE_UP=0  # on_exit tears everything down
+            STOP_REQUESTED=1  # and that is not a failure
+        else
+            SERVICE_UP=1  # Keep it: on_exit must not tear down a setup the user wants to keep
+        fi
+        return 0
+    fi
+
+    # Stop at the first failed stage instead of reporting a working setup
+    if ! configure_usb_gadget; then
+        add_run_log "[ERROR] USB gadget configuration failed"
+    elif ! configure_network; then
+        add_run_log "[ERROR] Network configuration failed"
+    elif ! start_dhcp_service; then
+        add_run_log "[ERROR] DHCP service start failed"
+    elif ! start_ssh_service; then
+        add_run_log "[ERROR] SSH service start failed"
+    else
+        SERVICE_UP=1
+    fi
+
+    if [ "$SERVICE_UP" -eq 1 ]; then
+        # One question covers both outcomes: Yes tears down, No leaves it running.
+        # Default is No (--defaultno): the point of the run is to end up connected.
+        local text
+        text=$(printf '%s\n' \
+            'SSH over OTG is ready.' \
+            '' \
+            "$(conn_info)" \
+            '' \
+            'If the network is not configured automatically:' \
+            '  IP 192.168.7.2 / mask 255.255.255.0' \
+            '' \
+            'Exit and shut the network down?' \
+            '' \
+            '  Yes - unbind the gadget and stop DHCP' \
+            '  No  - keep it running, so you can stay connected')
+        if dialog_confirm "$text"; then
+            SERVICE_UP=0  # on_exit tears everything down
+            STOP_REQUESTED=1  # and that is not a failure
+        else
+            SERVICE_UP=1  # on_exit leaves the setup alone
+        fi
+    else
+        # Failure: the collected log is all the evidence there is, so show it here.
+        # msgbox does not scroll, so keep it to the tail plus the error lines.
+        local brief
+        brief=$(printf '%b' "$RUN_LOG" | grep . | tail -n 12 || true)
+        safe_msgbox "$(printf 'SSH over OTG setup FAILED:\n\n%s' "${brief:-no details}")" 18 70
+    fi
     return 0
 }
 
-# Check root permission
-[ "$(id -u)" -ne 0 ] && exec sudo "$0" "$@"  # If not root user, use sudo to re-execute script
+# Exit path: a working setup is left alone, anything else is torn down
+on_exit() {
+    stop_gptokeyb
+    printf "\e[?25h" > "$CURR_TTY" 2>/dev/null || true  # Always restore the cursor
 
-# Set signal handling - Execute cleanup function when receiving exit signal
-trap cleanup EXIT SIGINT SIGTERM
+    if [ "$SERVICE_UP" -eq 1 ]; then
+        printf "\033c" > "$CURR_TTY" 2>/dev/null || true  # Clean screen, the setup stays up
+        return 0
+    fi
 
-# Execute main function
+    # A tear-down is either what the user just asked for, or the cleanup after a failure
+    stop_dhcp_service
+    cleanup_usb_gadget
+
+    if [ "$STOP_REQUESTED" -eq 1 ]; then
+        # Asked for and done: no box to dismiss, the run is simply over
+        printf "\033c" > "$CURR_TTY" 2>/dev/null || true
+        return 0
+    fi
+
+    # Keep the failure reason on screen: SSH is exactly what failed, so the console is
+    # the only place the user can still read what went wrong
+    local errs
+    errs=$(printf '%b' "$RUN_LOG" | grep '\[ERROR\]' | tail -n 3 || true)
+    printf '\nSetup did not complete.\n%s\n' "$errs" > "$CURR_TTY" 2>/dev/null || true
+    return 0
+}
+
+# A signal means the user gave up: leave nothing half-built behind
+on_interrupt() {
+    SERVICE_UP=0
+    add_run_log "[INFO] Interrupted, tearing down"
+    exit 130
+}
+
+# configfs, dnsmasq and the system sshd all need root
+if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1; then
+        exec sudo "$(readlink -f "$0")" "$@"  # Re-execute with absolute path as root
+    fi
+    printf "This script must be run as root.\n" >&2
+    exit 1
+fi
+
+# Serialise runs: a second instance would tear down the gadget the first one just built,
+# forcing the host to re-enumerate and killing any live session
+if command -v flock >/dev/null 2>&1 && : >> "$LOCK_FILE" 2>/dev/null; then
+    exec 9>>"$LOCK_FILE"
+    if ! flock -n 9; then
+        printf "Another instance is already running.\n" >&2
+        exit 1
+    fi
+fi
+
+# Usage: <script> [stop] - "stop" shuts an existing setup down without opening a UI
+# Runs before the traps are installed, otherwise on_exit would clear the screen again
+if [ "${1:-}" = "stop" ]; then
+    stop_dhcp_service
+    cleanup_usb_gadget
+    printf "SSH over OTG stopped.\n"
+    exit 0
+fi
+
+# Set signal handling: signals tear down, a normal exit keeps the services alive
+trap on_exit EXIT
+trap on_interrupt INT TERM HUP
+
 main
