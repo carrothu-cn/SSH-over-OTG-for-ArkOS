@@ -16,13 +16,15 @@
 # The gadget, DHCP and sshd keep running after the script exits.
 # Run it again while it is up to stop it, or call it with "stop":
 #   ./"SSH over OTG for ArkOS.sh" stop
+# A run that builds the setup starts a new log; anything else appends to that one.
+# The log stays at /tmp/ssh_over_otg.log after the script exits.
 #
 # Based on work by AlternativeRoom4499
 # https://www.reddit.com/r/R36S/comments/1kzwn5d/ssh_over_otg_on_arkos_installed_r36sc/
 # Modified by: carrothu-cn
 # Version: 1.1
 
-set -euo pipefail  # Enable strict error handling mode
+set -euo pipefail  # A failed stage must stop the run, not lead on to a "ready" box
 
 # Constants: paths, addresses and the numbers shared between functions
 readonly SCRIPT_NAME=$(basename "$0")
@@ -38,10 +40,10 @@ readonly DHCP_CONF="/tmp/usb_dhcp.conf"
 readonly DHCP_PID="/tmp/usb_dhcp.pid"
 readonly DHCP_LEASE="/tmp/usb_dhcp.leases"  # Keep leases off the SD card (dnsmasq defaults to /var/lib/misc)
 readonly LOCK_FILE="/tmp/ssh_over_otg.lock"  # Serialises concurrent runs
+readonly LOG_FILE="/tmp/ssh_over_otg.log"  # Describes the run that built the setup; later runs append a line
 readonly GPT_BIN="/opt/inttools/gptokeyb"
 readonly GPT_KEYS="/opt/inttools/keys.gptk"
 
-RUN_LOG=""  # Collected lines, shown only when a stage fails
 SERVICE_UP=0  # 1 = services are running; on exit we keep them alive instead of tearing down
 STOP_REQUESTED=0  # 1 = the user asked to stop, so the tear-down is not a failure
 IFACE="usb0"  # Network interface name; the kernel decides it, see detect_iface()
@@ -56,9 +58,10 @@ export LC_ALL=C.UTF-8
 export TERM=linux
 unset FBTERM
 
-# Log lines stay in memory. Only a failing run reads them back, into the last box.
+# Every line goes to the log file, the only record that outlives the dialog: the closing
+# boxes print it, and the console prints its [ERROR] lines when a stage fails.
 add_run_log() {
-    RUN_LOG+="\n$1"
+    printf '%s\n' "$1" >> "$LOG_FILE" 2>/dev/null || true
 }
 
 # Take over the console: clear whatever the frontend left on screen
@@ -70,8 +73,8 @@ init_terminal() {
     sleep 1  # Long enough to read the line above
 }
 
-# Text box with one OK button. Never fails: a missing dialog must not abort the run
-# Text must already contain real newlines: msgbox does not scroll, so long text is clipped
+# Text box with one OK button. Never fails: a missing dialog must not abort the run.
+# The text has to carry real newlines, so the callers build it with printf '%s\n'.
 safe_msgbox() {
     local text="${1:-Done.}"
     local height="${2:-6}"
@@ -88,16 +91,20 @@ safe_msgbox() {
 }
 
 # Yes/No box: 0 = Yes, 1 = No. A missing dialog also answers No, which is the safe side.
-# The box is sized from its text: dialog clips silently, and a fixed 12x60 cut the
-# ready box down to the first few lines.
+# The box is sized from the question alone, never from the log appended after it: dialog
+# gives the text height - 4 rows, so +4 shows exactly the question and puts the first
+# log row below the fold. yesno is not clipped there - it binds the arrow keys and
+# PgUp/PgDn and scrolls, and prints a percentage at the bottom while text is cut off.
 dialog_confirm() {
     local text="${1:-Continue?}"
-    local lines longest height width
+    local question lines longest height width
 
     command -v dialog >/dev/null 2>&1 || return 1
-    lines=$(printf '%s\n' "$text" | wc -l)
-    longest=$(printf '%s\n' "$text" | awk 'length > m { m = length } END { print m + 0 }')
-    height=$((lines + 6))  # borders, padding and the button row
+    # The log block starts at a blank line followed by "[path]"; cut the text there
+    question=${text%%$'\n\n['*}
+    lines=$(printf '%s\n' "$question" | wc -l)
+    longest=$(printf '%s\n' "$question" | awk 'length > m { m = length } END { print m + 0 }')
+    height=$((lines + 4))  # borders and the button row; every question row fits
     width=$((longest + 8))  # leave room for a long line plus the borders
     [ "$height" -lt 10 ] && height=10
     [ "$width" -lt 50 ] && width=50
@@ -110,6 +117,25 @@ dialog_confirm() {
 # The two lines every dialog repeats: how to connect, and with which password
 conn_info() {
     printf '  ark@%s\n  (default password: ark)' "$DEVICE_IP"
+}
+
+# Dialog text followed by the whole log, under its own path; both closing dialogs end
+# with it. No tail limit: the box does not grow with the text, so the log can be
+# complete and still be read by scrolling.
+with_log() {
+    printf '%s\n\n[%s]\n%s' "$1" "$LOG_FILE" "$(cat "$LOG_FILE" 2>/dev/null || true)"
+}
+
+# Both closing dialogs ask the same thing and lead to the same two outcomes: Yes tears
+# the setup down, No leaves it as it is. Default is No (--defaultno): the point of a run
+# is to end up connected, so a stray button press must not undo the setup.
+apply_exit_choice() {
+    if dialog_confirm "$1"; then
+        SERVICE_UP=0      # on_exit tears everything down
+        STOP_REQUESTED=1  # and that is not a failure
+    else
+        SERVICE_UP=1      # on_exit leaves the setup alone
+    fi
 }
 
 # The kernel names the interface, not us: if another gadget already holds usb0 this
@@ -277,14 +303,12 @@ start_dhcp_service() {
     command -v dnsmasq >/dev/null 2>&1 || { add_run_log "[ERROR] dnsmasq not found"; return 1; }
     stop_dhcp_service  # Never let two servers share the pool
 
-    # The lease must carry no default route and no DNS server: give the host either
-    # one and Windows pushes its internet traffic into a cable with no uplink, then
-    # goes offline. Leaving the options out is not enough. dnsmasq fills in defaults
-    # of its own and announces ITSELF, and the obvious 0.0.0.0 is read as "this
-    # machine", which is 192.168.7.1 again. A bare option with no data is the
-    # documented way to switch a default off ("option:router will result in no router
-    # option being sent"). The netmask alone still gives the host its on-link route
-    # to 192.168.7.0/24, which is all SSH needs.
+    # The lease must carry no default route and no DNS server, or Windows sends all its
+    # internet traffic into a cable with no uplink and goes offline. Leaving the options
+    # out is not enough: dnsmasq fills in defaults of its own and announces ITSELF, and
+    # the obvious 0.0.0.0 is read as "this machine", which is 192.168.7.1 again. A bare
+    # option with no data is the documented way to switch a default off. The netmask
+    # alone still gives the host its on-link route to 192.168.7.0/24, all SSH needs.
     cat > "$DHCP_CONF" << EOF
 port=0
 interface=$IFACE
@@ -400,13 +424,25 @@ setup_gamepad_support() {
 # Main flow: already-running check, staged setup, one closing question
 main() {
     init_terminal
+
+    # Only a run that rebuilds the setup opens a new log. One that finds everything up
+    # changes nothing, so it keeps the log of the run that built it - that is the one
+    # worth reading, and nothing truncates it afterwards, so it survives a stop.
+    detect_iface  # A running gadget may own an interface other than usb0
+    local already=0
+    if gadget_is_up; then
+        already=1
+    else
+        printf 'SSH over OTG for (d)ArkOS - %s\n' "$(date '+%F %T')" > "$LOG_FILE" 2>/dev/null || true
+    fi
+
+    # After the truncation above, so its warnings land in this run's log
     setup_gamepad_support
 
-    # detect_iface first: a running gadget may own an interface other than usb0.
-    # Rebuilding it makes the host re-enumerate the device and drops any live session,
-    # so the only thing offered here is stopping the existing setup.
-    detect_iface
-    if gadget_is_up; then
+    # Rebuilding a live gadget makes the host re-enumerate the device and drops any
+    # session, so the only thing offered here is stopping the existing setup.
+    if [ "$already" -eq 1 ]; then
+        add_run_log "[INFO] $(date '+%F %T') re-run, setup already on $IFACE"
         local ask
         ask=$(printf '%s\n' \
             'SSH over OTG is already running.' \
@@ -417,12 +453,8 @@ main() {
             '' \
             '  Yes - unbind the gadget and stop DHCP' \
             '  No  - keep it running, so you can stay connected')
-        if dialog_confirm "$ask"; then
-            SERVICE_UP=0  # on_exit tears everything down
-            STOP_REQUESTED=1  # and that is not a failure
-        else
-            SERVICE_UP=1  # Keep it: on_exit must not tear down a setup the user wants to keep
-        fi
+        ask=$(with_log "$ask")
+        apply_exit_choice "$ask"
         return 0
     fi
 
@@ -440,8 +472,6 @@ main() {
     fi
 
     if [ "$SERVICE_UP" -eq 1 ]; then
-        # One question covers both outcomes: Yes tears down, No leaves it running.
-        # Default is No (--defaultno): the point of the run is to end up connected.
         local text
         text=$(printf '%s\n' \
             'SSH over OTG is ready.' \
@@ -455,18 +485,16 @@ main() {
             '' \
             '  Yes - unbind the gadget and stop DHCP' \
             '  No  - keep it running, so you can stay connected')
-        if dialog_confirm "$text"; then
-            SERVICE_UP=0  # on_exit tears everything down
-            STOP_REQUESTED=1  # and that is not a failure
-        else
-            SERVICE_UP=1  # on_exit leaves the setup alone
-        fi
+        text=$(with_log "$text")
+        apply_exit_choice "$text"
     else
-        # Failure: the collected log is all the evidence there is, so show it here.
-        # msgbox does not scroll, so keep it to the tail plus the error lines.
-        local brief
-        brief=$(printf '%b' "$RUN_LOG" | grep . | tail -n 12 || true)
-        safe_msgbox "$(printf 'SSH over OTG setup FAILED:\n\n%s' "${brief:-no details}")" 18 70
+        # Failure: the log is all the evidence there is. Its tail goes in the box with the
+        # path below it, and the height is computed so nothing needs scrolling to be read.
+        local brief text lines
+        brief=$(tail -n 10 "$LOG_FILE" 2>/dev/null || true)
+        text=$(printf 'SSH over OTG setup FAILED:\n\n%s\n\nFull log: %s' "${brief:-no details}" "$LOG_FILE")
+        lines=$(printf '%s\n' "$text" | wc -l)
+        safe_msgbox "$text" $((lines + 6)) 70
     fi
     return 0
 }
@@ -491,11 +519,11 @@ on_exit() {
         return 0
     fi
 
-    # Keep the failure reason on screen: SSH is exactly what failed, so the console is
-    # the only place the user can still read what went wrong
+    # The box is gone once dismissed, so the console is the only place the reason is
+    # still readable after the run
     local errs
-    errs=$(printf '%b' "$RUN_LOG" | grep '\[ERROR\]' | tail -n 3 || true)
-    printf '\nSetup did not complete.\n%s\n' "$errs" > "$CURR_TTY" 2>/dev/null || true
+    errs=$(grep '\[ERROR\]' "$LOG_FILE" 2>/dev/null | tail -n 3 || true)
+    printf '\nSetup did not complete.\n%s\nFull log: %s\n' "$errs" "$LOG_FILE" > "$CURR_TTY" 2>/dev/null || true
     return 0
 }
 
@@ -530,6 +558,8 @@ fi
 if [ "${1:-}" = "stop" ]; then
     stop_dhcp_service
     cleanup_usb_gadget
+    # Append rather than truncate: this is the last line of the log the setup left behind
+    add_run_log "[INFO] $(date '+%F %T') stop requested, services torn down"
     printf "SSH over OTG stopped.\n"
     exit 0
 fi
